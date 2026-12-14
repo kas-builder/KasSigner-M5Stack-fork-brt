@@ -311,3 +311,19 @@ pub fn run_address_tests() -> (usize, usize) {
 
     (passed, total + 2)
 }
+/// Vault review address using the explicitly bound request network. Existing
+/// ordinary address encoders remain unchanged.
+pub(crate) fn encode_vault_address<'a>(key: &[u8;32], testnet: bool, out: &'a mut [u8;MAX_ADDR_LEN]) -> &'a str {
+    encode_network_address(key, AddressType::P2PK, testnet, out)
+}
+/// Standard P2PK/P2SH display using the explicitly supplied network context.
+pub(crate) fn encode_network_address<'a>(key: &[u8;32], kind: AddressType, testnet: bool, out: &'a mut [u8;MAX_ADDR_LEN]) -> &'a str {
+    let prefix: &[u8]=if testnet {b"kaspatest"} else {b"kaspa"};
+    let mut payload=[0u8;34];payload[0]=kind as u8;payload[1..33].copy_from_slice(key);
+    let mut data=[0u8;56];let n=convert_bits_8to5(&payload,33,&mut data);
+    let checksum=create_checksum(prefix,&data[..n]);
+    out[..prefix.len()].copy_from_slice(prefix);out[prefix.len()]=b':';let mut at=prefix.len()+1;
+    for &v in &data[..n] {out[at]=CHARSET[v as usize];at+=1;}
+    for i in 0..8 {out[at]=CHARSET[((checksum>>(5*(7-i)))&31) as usize];at+=1;}
+    core::str::from_utf8(&out[..at]).unwrap_or("")
+}

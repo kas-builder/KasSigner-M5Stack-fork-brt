@@ -234,11 +234,11 @@ pub fn sign_and_serialize_multi(
 /// real bottleneck of the ~30-40 s total signing time. Logs appear on the
 /// serial monitor prefixed with `[sign_t]`.
 #[inline(never)]
-pub fn sign_and_serialize_multisig(
+fn sign_and_serialize_multisig(
     tx: &mut wallet::transaction::Transaction,
     seed_mgr: &seed_manager::SeedManager,
     buf: &mut [u8],
-) -> usize {
+) -> Result<usize, SignExportError> {
     use esp_hal::time::Instant;
     let t_start = Instant::now();
 
@@ -291,17 +291,17 @@ pub fn sign_and_serialize_multisig(
                 st == wallet::transaction::ScriptType::Multisig || st == wallet::transaction::ScriptType::P2SH
             });
             if has_multisig {
-                wallet::pskt::serialize_signed_pskt_v2(tx, buf).unwrap_or(0)
+                wallet::pskt::serialize_signed_pskt_v2(tx, buf).map_err(SignExportError::Serialization)
             } else {
-                wallet::pskt::serialize_signed_pskt(tx, buf).unwrap_or(0)
+                wallet::pskt::serialize_signed_pskt(tx, buf).map_err(SignExportError::Serialization)
             }
         }
-        Err(_) => 0,
+        Err(error) => Err(SignExportError::Signing(error)),
     };
     let t_end = Instant::now();
     let ser_ms = (t_end - t_after_sign).as_millis();
     let total_ms = (t_end - t_start).as_millis();
-    crate::log!("[sign_t] serialize: {} ms (KSPT {} B)", ser_ms, result);
+    crate::log!("[sign_t] serialize: {} ms (KSPT {} B)", ser_ms, result.as_ref().copied().unwrap_or(0));
     crate::log!("[sign_t] TOTAL: {} ms", total_ms);
 
     // Wipe all seed material from stack
@@ -724,9 +724,15 @@ pub fn handle_signing_step(
                             });
                             if has_multisig {
                                 // Multisig: sign with ALL loaded seed slots
-                                ad.signed_qr_len = sign_and_serialize_multisig(
+                                match sign_and_serialize_multisig(
                                     &mut ad.demo_tx, &ad.seed_mgr,
-                                    &mut ad.signed_qr_buf);
+                                    &mut ad.signed_qr_buf) {
+                                    Ok(len) => ad.signed_qr_len = len,
+                                    Err(error) => {
+                                        signing_error = Some(error);
+                                        ad.signed_qr_len = 0;
+                                    }
+                                }
                                 let (present, required) = wallet::pskt::signature_status(&ad.demo_tx);
                                 ad.tx_sigs_present = present;
                                 ad.tx_sigs_required = required;
@@ -766,19 +772,19 @@ pub fn handle_signing_step(
                     log!("   Signed response: {} bytes", ad.signed_qr_len);
                     if ad.signed_qr_len == 0 {
                         log!("   ✗ Signing or response serialization failed; refusing empty QR");
-                        let detail = match signing_error {
+                        let detail = match &signing_error {
                             Some(SignExportError::Signing(wallet::pskt::PsktError::InputDerivationMismatch(i))) =>
-                                alloc::format!("Input {} path mismatch", i as usize + 1),
+                                alloc::format!("Input {} path mismatch", *i as usize + 1),
                             Some(SignExportError::Signing(wallet::pskt::PsktError::ChangeDerivationMismatch(i))) =>
-                                alloc::format!("Change {} path mismatch", i as usize + 1),
+                                alloc::format!("Change {} path mismatch", *i as usize + 1),
                             Some(SignExportError::Signing(wallet::pskt::PsktError::InvalidDerivationHint)) =>
                                 alloc::format!("Invalid derivation hint"),
                             Some(SignExportError::Signing(wallet::pskt::PsktError::AccountDerivationFailed)) =>
                                 alloc::format!("Wallet account key failed"),
                             Some(SignExportError::Signing(wallet::pskt::PsktError::InputKeyDerivationFailed(i))) =>
-                                alloc::format!("Input {} key derivation failed", i as usize + 1),
+                                alloc::format!("Input {} key derivation failed", *i as usize + 1),
                             Some(SignExportError::Signing(wallet::pskt::PsktError::InputSignatureFailed(i))) =>
-                                alloc::format!("Input {} Schnorr signing failed", i as usize + 1),
+                                alloc::format!("Input {} Schnorr signing failed", *i as usize + 1),
                             Some(SignExportError::Signing(wallet::pskt::PsktError::NoMatchingInput(true))) =>
                                 alloc::format!("V4 input was not signed"),
                             Some(SignExportError::Signing(wallet::pskt::PsktError::NoMatchingInput(false))) =>
@@ -793,9 +799,17 @@ pub fn handle_signing_step(
                                 alloc::format!("Response encoding failed"),
                             None => alloc::format!("Transaction was not exported"),
                         };
-                        boot_display.draw_tx_error_screen(
-                            "Signing failed",
-                            &detail);
+                        let recovery_key_mismatch = matches!(signing_error,
+                            Some(SignExportError::Signing(wallet::pskt::PsktError::InputDerivationMismatch(0))))
+                            && ad.demo_tx.num_inputs == 1
+                            && matches!(ad.demo_tx.inputs[0].vault_signing_action, 4 | 6);
+                        if recovery_key_mismatch {
+                            boot_display.draw_tx_error_screen(
+                                "Recovery key mismatch",
+                                "The active seed does not control\nthis vault's recovery address.\nLoad the recovery seed\nand try again.");
+                        } else {
+                            boot_display.draw_tx_error_screen("Signing failed", &detail);
+                        }
                         sound::beep_error(delay);
                         ad.app.state = crate::app::input::AppState::Rejected;
                         ad.needs_redraw = false;

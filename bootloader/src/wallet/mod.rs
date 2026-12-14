@@ -36,6 +36,8 @@ pub mod schnorr;
 pub mod hmac;
 pub mod address;
 pub mod pskt;
+mod kspt_trailer;
+pub(crate) mod vault_signing;
 pub mod std_pskt;
 pub mod sighash;
 pub mod transaction;

@@ -404,7 +404,7 @@ fn process_confirmed_qr(
     } else if len >= 4 && &data[..4] == b"KSPT" {
         // KSPT transaction — check version
         let pskt_version = if len >= 5 { data[4] } else { 0x01 };
-        if pskt_version == 0x02 || pskt_version == 0x03 {
+        if pskt_version == 0x02 || pskt_version == 0x03 || pskt_version == 0x05 || pskt_version == 0x06 || pskt_version == 0x07 {
             // v2/v3 KSPT: partially signed (from another signer)
             match wallet::pskt::parse_signed_pskt_v2(data, &mut ad.demo_tx) {
                 Ok(()) => {
@@ -421,7 +421,12 @@ fn process_confirmed_qr(
                 }
                 Err(e) => {
                     log!("   → KSPT v{} parse error: {:?}", pskt_version, e);
-                    boot_display.draw_tx_error_screen("Too many UTXOs", "Consolidate first");
+                    if matches!(e,wallet::pskt::PsktError::VaultSigningContextRequired) {
+                        boot_display.draw_tx_error_screen("Use vault signing", "Update companion app");
+                    } else if matches!(e,wallet::pskt::PsktError::InvalidVaultSigningContext) {
+                        boot_display.draw_tx_error_screen("Invalid request", "Script check failed");
+                    } else if pskt_version==0x05 || pskt_version==0x06 || pskt_version==0x07 {boot_display.draw_tx_error_screen("Invalid vault", "Request rejected");}
+                    else {boot_display.draw_tx_error_screen("Too many UTXOs", "Consolidate first");}
                     sound::beep_error(delay);
                     ad.app.state = crate::app::input::AppState::Rejected;
                     ad.needs_redraw = false; // already drawn

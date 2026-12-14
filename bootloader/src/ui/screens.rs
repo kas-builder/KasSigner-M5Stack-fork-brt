@@ -410,6 +410,9 @@ impl<'a> BootDisplay<'a> {
 pub fn draw_tx_page(&mut self, tx: &crate::wallet::transaction::Transaction, page: u8,
         receive_pks: &[[u8; 32]; 20], change_pks: &[[u8; 32]; 5],
         account_key_raw: Option<&[u8; 65]>) {
+        if tx.num_inputs>0 && tx.inputs[0].vault_signing_action!=0 {
+            self.draw_vault_tx_page(tx,page);return;
+        }
         self.display.clear(COLOR_BG).ok();
 
         use core::fmt::Write;
@@ -438,18 +441,19 @@ pub fn draw_tx_page(&mut self, tx: &crate::wallet::transaction::Transaction, pag
                 .sum();
             let fee = total_in.saturating_sub(total);
 
+            let unit = if tx.funding_network == 2 { "TKAS" } else { "KAS" };
             let mut out_text = heapless::String::<32>::new();
-            write!(&mut out_text, "Out: {}.{:08} KAS", total / 100_000_000, total % 100_000_000).ok();
+            write!(&mut out_text, "Out: {}.{:08} {unit}", total / 100_000_000, total % 100_000_000).ok();
             let w = measure_body(out_text.as_str());
             draw_lato_body(&mut self.display, out_text.as_str(), (320 - w) / 2, 72, COLOR_TEXT);
 
             let mut in_text = heapless::String::<32>::new();
-            write!(&mut in_text, "In:  {}.{:08} KAS", total_in / 100_000_000, total_in % 100_000_000).ok();
+            write!(&mut in_text, "In:  {}.{:08} {unit}", total_in / 100_000_000, total_in % 100_000_000).ok();
             let w = measure_body(in_text.as_str());
             draw_lato_body(&mut self.display, in_text.as_str(), (320 - w) / 2, 98, COLOR_ORANGE);
 
             let mut fee_text = heapless::String::<32>::new();
-            write!(&mut fee_text, "Fee: {}.{:08} KAS", fee / 100_000_000, fee % 100_000_000).ok();
+            write!(&mut fee_text, "Fee: {}.{:08} {unit}", fee / 100_000_000, fee % 100_000_000).ok();
             let w = measure_body(fee_text.as_str());
             draw_lato_body(&mut self.display, fee_text.as_str(), (320 - w) / 2, 124, COLOR_TEXT);
 
@@ -585,7 +589,8 @@ pub fn draw_tx_page(&mut self, tx: &crate::wallet::transaction::Transaction, pag
                 let kas = output.value / 100_000_000;
                 let sompi = output.value % 100_000_000;
                 let mut amount_text = heapless::String::<32>::new();
-                write!(&mut amount_text, "{kas}.{sompi:08} KAS").ok();
+                let unit = if tx.funding_network == 2 { "TKAS" } else { "KAS" };
+                write!(&mut amount_text, "{kas}.{sompi:08} {unit}").ok();
                 let amount_color = if is_change { COLOR_TEXT_DIM } else { COLOR_ORANGE };
                 let aw = measure_title(amount_text.as_str());
                 draw_lato_title(&mut self.display, amount_text.as_str(),
@@ -618,8 +623,9 @@ pub fn draw_tx_page(&mut self, tx: &crate::wallet::transaction::Transaction, pag
                     key_or_hash.copy_from_slice(&spk.script[src_start..src_start + 32]);
 
                     let mut addr_buf = [0u8; wallet::address::MAX_ADDR_LEN];
-                    let addr = wallet::address::encode_address_str(
-                        &key_or_hash, addr_type, &mut addr_buf);
+                    let addr = if tx.funding_network != 0 {
+                        wallet::address::encode_network_address(&key_or_hash, addr_type, tx.funding_network == 2, &mut addr_buf)
+                    } else { wallet::address::encode_address_str(&key_or_hash, addr_type, &mut addr_buf) };
 
                     // Tag line above the address: "To P2SH:" helps the
                     // signer see at a glance that funds are going to a
@@ -767,6 +773,62 @@ pub fn draw_tx_page(&mut self, tx: &crate::wallet::transaction::Transaction, pag
         write!(&mut page_text, "Page {}/{}", page + 1, total_pages).ok();
         let pw = measure_body(page_text.as_str());
         draw_lato_body(&mut self.display, page_text.as_str(), (320 - pw) / 2, 225, COLOR_TEXT_DIM);
+        self.draw_back_button();
+    }
+
+    /// Known vaults use the existing two-page review flow. The destination for
+    /// delay creation is the P2PK committed by the verified pending script.
+    fn draw_vault_tx_page(&mut self, tx: &crate::wallet::transaction::Transaction, page: u8) {
+        use core::fmt::Write;
+        let Ok(review)=crate::wallet::vault_signing::review(tx) else {
+            self.draw_tx_error_screen("Invalid vault", "Request rejected");return;
+        };
+        self.display.clear(COLOR_BG).ok();
+        let title=if page==0 {"VAULT REVIEW"} else if tx.inputs[0].vault_signing_action==3 {
+            "COMMITTED DESTINATION"
+        } else {"DESTINATION"};
+        draw_oswald_header(&mut self.display,title,(320-measure_header(title))/2,30,COLOR_TEXT);
+        Line::new(Point::new(20,40),Point::new(300,40))
+            .into_styled(PrimitiveStyle::with_stroke(KASPA_TEAL,1)).draw(&mut self.display).ok();
+        let unit=if review.network==1 {"TKAS"} else {"KAS"};
+        let mut text=heapless::String::<64>::new();
+        if page==0 {
+            draw_lato_title(&mut self.display,review.action,(320-measure_title(review.action))/2,64,KASPA_ACCENT);
+            let value=tx.outputs[0].value;
+            write!(&mut text,"Out: {}.{:08} {}",value/100_000_000,value%100_000_000,unit).ok();
+            draw_lato_body(&mut self.display,&text,(320-measure_body(&text))/2,94,COLOR_TEXT);
+            text.clear();let fee=tx.fee();
+            write!(&mut text,"Fee: {}.{:08} {}",fee/100_000_000,fee%100_000_000,unit).ok();
+            draw_lato_body(&mut self.display,&text,(320-measure_body(&text))/2,120,COLOR_TEXT);
+            text.clear();
+            if review.absolute {write!(&mut text,"Unlock DAA: {}",review.daa).ok();}
+            else if tx.inputs[0].vault_signing_action==3 {write!(&mut text,"Delay: {} DAA",review.daa).ok();}
+            else if tx.inputs[0].vault_signing_action==5 {write!(&mut text,"Required age: {} DAA",review.daa).ok();}
+            else {text.push_str("Immediate").ok();}
+            draw_lato_body(&mut self.display,&text,(320-measure_body(&text))/2,150,COLOR_ORANGE);
+            text.clear();
+            write!(&mut text,"{} | {} V{}",if review.network==1 {"Testnet 10"} else {"Mainnet"},
+                if review.absolute {"Time-lock"} else {"Vault"},review.version).ok();
+            draw_lato_body(&mut self.display,&text,(320-measure_body(&text))/2,179,COLOR_TEXT_DIM);
+            text.clear();write!(&mut text,"{} {}/{}",if review.recovery {"Recovery"} else {"Owner"},
+                tx.inputs[0].vault_signing_chain,tx.inputs[0].vault_signing_index).ok();
+            draw_lato_body(&mut self.display,&text,(320-measure_body(&text))/2,205,COLOR_TEXT_DIM);
+        } else {
+            let value=tx.outputs[0].value;
+            write!(&mut text,"{}.{:08} {}",value/100_000_000,value%100_000_000,unit).ok();
+            draw_lato_title(&mut self.display,&text,(320-measure_title(&text))/2,75,COLOR_ORANGE);
+            let key: [u8;32]=review.destination[3..35].try_into().unwrap();
+            let mut buffer=[0u8;crate::wallet::address::MAX_ADDR_LEN];
+            let address=crate::wallet::address::encode_vault_address(&key,review.network==1,&mut buffer);
+            let third=(address.len()+2)/3;let colon=address.find(':').map(|p|p+1).unwrap_or(0);
+            for (i,line) in address.as_bytes().chunks(third).enumerate() {
+                let line=core::str::from_utf8(line).unwrap_or("");
+                self.draw_addr_line_emph(line,i*third,colon,colon+8,address.len().saturating_sub(8),
+                    (320-measure_title(line))/2,120+i as i32*26);
+            }
+        }
+        text.clear();write!(&mut text,"Page {}/2",page+1).ok();
+        draw_lato_body(&mut self.display,&text,(320-measure_body(&text))/2,225,COLOR_TEXT_DIM);
         self.draw_back_button();
     }
 
@@ -923,8 +985,11 @@ pub fn draw_tx_page(&mut self, tx: &crate::wallet::transaction::Transaction, pag
 
         let w1 = measure_title(line1);
         draw_lato_title(&mut self.display, line1, (320 - w1) / 2, 100, COLOR_TEXT);
-        let w2 = measure_body(line2);
-        draw_lato_body(&mut self.display, line2, (320 - w2) / 2, 130, COLOR_TEXT_DIM);
+        for (index, line) in line2.split('\n').enumerate() {
+            let w2 = measure_body(line);
+            draw_lato_body(&mut self.display, line, (320 - w2) / 2,
+                130 + index as i32 * 18, COLOR_TEXT_DIM);
+        }
 
         // Tap hint
         let hw = measure_body("Tap to continue");
@@ -1802,7 +1867,7 @@ pub fn draw_home_grid(&mut self) {
     /// Same layout as the standard confirm screen but with a
     /// "CONFIRM COVENANT?" header so the user knows they are
     /// spending from a covenant address.
-    pub fn draw_confirm_send_covenant(&mut self, amount_str: &str, fee_str: &str) {
+    pub fn draw_confirm_send_covenant(&mut self, amount_str: &str, fee_str: &str, action: Option<&str>) {
         self.clear_keep_nav();
 
         let tw = measure_header("CONFIRM COVENANT?");
@@ -1821,7 +1886,7 @@ pub fn draw_home_grid(&mut self) {
         draw_lato_body(&mut self.display, &fee_buf, 40, 90, COLOR_TEXT);
 
         // Covenant P2SH label
-        draw_lato_body(&mut self.display, "Covenant P2SH", 40, 108, KASPA_ACCENT);
+        draw_lato_body(&mut self.display, action.unwrap_or("Covenant P2SH"), 40, 108, KASPA_ACCENT);
 
         // CONFIRM button (green) — y=120..170
         let confirm_green = COLOR_GREEN_BTN;

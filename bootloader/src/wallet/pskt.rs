@@ -99,6 +99,7 @@ const DERIVATION_NONE: u16 = 0xFFFF;
 
 /// KSPT v3: identical to v2 but redeem_len is u16 LE instead of u8.
 const FORMAT_VERSION_V3: u8 = 0x03;
+const FORMAT_VERSION_VAULT: u8 = 0x05;
 
 /// Maximum signatures in response
 pub const MAX_SIGNATURES: usize = MAX_INPUTS;
@@ -139,6 +140,9 @@ pub enum PsktError {
     NoOutputs,
     /// Invalid or unsupported KSPT v4 derivation metadata
     InvalidDerivationHint,
+    /// A v5 request has an invalid or mismatched vault signing context.
+    InvalidVaultSigningContext,
+    VaultSigningContextRequired,
     /// A supplied input path does not match the input script (zero-based position).
     InputDerivationMismatch(u8),
     /// A supplied change path does not match the output script (zero-based position).
@@ -522,6 +526,7 @@ pub fn serialize_pskt(tx: &Transaction, output: &mut [u8]) -> Result<usize, Pskt
 /// Same as serialize_kspt but with signatures appended per input.
 /// flags byte = 0x01 to indicate signed KSPT.
 pub fn serialize_signed_pskt(tx: &Transaction, output: &mut [u8]) -> Result<usize, PsktError> {
+    if tx.funding_network != 0 { return serialize_signed_pskt_v2(tx, output); }
     let mut w = ByteWriter::new(output);
 
     let has_covenant_data = (0..tx.num_outputs).any(|i| tx.outputs[i].has_covenant);
@@ -702,6 +707,8 @@ pub fn sign_transaction(
     private_key: &[u8; 32],
     sighash_type: SigHashType,
 ) -> Result<SignedResponse, PsktError> {
+    if tx.network_paths { return Err(PsktError::InvalidVaultSigningContext); }
+    super::vault_signing::validate_legacy_inputs(tx)?;
     use super::sighash;
 
     let mut response = SignedResponse::new();
@@ -723,6 +730,8 @@ pub fn sign_transaction_in_place(
     private_key: &[u8; 32],
     sighash_type: SigHashType,
 ) -> Result<usize, PsktError> {
+    if tx.network_paths { return Err(PsktError::InvalidVaultSigningContext); }
+    super::vault_signing::validate_legacy_inputs(tx)?;
     use super::sighash;
 
     for i in 0..tx.num_inputs {
@@ -749,6 +758,8 @@ pub fn sign_transaction_multi_addr(
     seed: &[u8; 64],
     sighash_type: SigHashType,
 ) -> Result<usize, PsktError> {
+    if tx.network_paths { return sign_network_transaction(tx, seed, sighash_type); }
+    super::vault_signing::validate_legacy_inputs(tx)?;
     use super::sighash;
     use super::bip32;
 
@@ -924,7 +935,10 @@ pub fn verified_change_output(
         || spk.script[0] != 0x20 || spk.script[33] != 0xAC {
         return false;
     }
-    super::bip32::derive_change_key(account_key, output.derivation_index)
+    (if output.network_derivation {
+        super::bip32::derive_child(account_key, 1)
+            .and_then(|chain| super::bip32::derive_child(&chain, output.network_derivation_index))
+    } else { super::bip32::derive_change_key(account_key, output.derivation_index) })
         .and_then(|key| key.public_key_x_only())
         .map(|pk| spk.script[1..33] == pk)
         .unwrap_or(false)
@@ -978,6 +992,16 @@ pub fn sign_transaction_multisig(
     sighash_type: SigHashType,
     active_seed_idx: Option<usize>,
 ) -> Result<usize, PsktError> {
+    if tx.network_paths {
+        let index = active_seed_idx.ok_or(PsktError::InvalidVaultSigningContext)?;
+        let (seed, loaded) = seeds.get(index).ok_or(PsktError::InvalidVaultSigningContext)?;
+        if !loaded { return Err(PsktError::InvalidVaultSigningContext); }
+        return sign_network_transaction(tx, seed, sighash_type);
+    }
+    if (0..tx.num_inputs).any(|i| tx.inputs[i].vault_signing_action != 0) {
+        return super::vault_signing::sign(tx, seeds, active_seed_idx, sighash_type);
+    }
+    super::vault_signing::validate_legacy_inputs(tx)?;
     use super::sighash;
     use super::bip32;
 
@@ -1457,13 +1481,17 @@ pub fn signature_status(tx: &Transaction) -> (u8, u8) {
 /// For each input, writes sig_count followed by each (pubkey_pos, sighash_type, 64-byte sig).
 /// This format allows round-tripping partial signatures between signers.
 pub fn serialize_signed_pskt_v2(tx: &Transaction, output: &mut [u8]) -> Result<usize, PsktError> {
+    let vault_context = (0..tx.num_inputs).any(|i| tx.inputs[i].vault_signing_action != 0);
+    if vault_context { super::vault_signing::validate_request(tx)?; }
+    if tx.funding_network != 0 { validate_funding_context(tx)?; }
     let mut w = ByteWriter::new(output);
 
     // Header: "KSPT" + version 0x03 + flags
     w.write_bytes(&PSKT_MAGIC)?;
-    w.write_u8(FORMAT_VERSION_V3)?; // v3: u16 LE redeem_len
+    w.write_u8(if tx.network_paths { 7 } else if vault_context { FORMAT_VERSION_VAULT } else if tx.funding_network != 0 { 6 } else { FORMAT_VERSION_V3 })?; // v3: u16 LE redeem_len
     let fully = if is_fully_signed(tx) { 0x01u8 } else { 0x00u8 };
     w.write_u8(fully)?; // flags: 0x01 = fully signed, 0x00 = partial
+    if tx.funding_network != 0 { w.write_u8(tx.funding_network - 1)?; }
 
     // Global
     w.write_u16_le(tx.version)?;
@@ -1504,6 +1532,13 @@ pub fn serialize_signed_pskt_v2(tx: &Transaction, output: &mut [u8]) -> Result<u
         if input.redeem_script_len > 0 {
             w.write_bytes(tx.redeem_bytes(i))?;
         }
+        if vault_context {
+            w.write_u8(input.vault_signing_action)?;
+            w.write_u8(input.vault_signing_chain)?;
+            w.write_bytes(&input.vault_signing_index.to_le_bytes())?;
+            w.write_u8(input.vault_signing_network)?;
+            if input.vault_signing_action==3 {w.write_bytes(&input.vault_signing_destination)?;}
+        }
     }
 
     // Outputs
@@ -1513,6 +1548,33 @@ pub fn serialize_signed_pskt_v2(tx: &Transaction, output: &mut [u8]) -> Result<u
         w.write_u16_le(out.script_public_key.version)?;
         w.write_spk_len(out.script_public_key.script_len)?;
         w.write_bytes(out.script_public_key.script_bytes())?;
+    }
+
+    if tx.network_paths {
+        validate_network_paths(tx)?;
+        for input in &tx.inputs[..tx.num_inputs] {
+            w.write_u8(input.derivation_chain)?;
+            w.write_bytes(&input.network_derivation_index.to_le_bytes())?;
+        }
+        for output in &tx.outputs[..tx.num_outputs] {
+            w.write_u8(output.derivation_chain)?;
+            w.write_bytes(&output.network_derivation_index.to_le_bytes())?;
+        }
+    }
+
+    // The unsigned request carries these records after its outputs. Preserve
+    // them in the signed return so the companion verifies the same transaction
+    // the device hashed. The v1 serializer uses its existing inline binding form.
+    if tx.has_stealth_tweak {
+        w.write_bytes(&super::kspt_trailer::stealth_tweak(&tx.stealth_tweak))?;
+    }
+    for i in 0..tx.num_outputs {
+        let out = &tx.outputs[i];
+        if out.has_covenant {
+            w.write_bytes(&super::kspt_trailer::covenant_binding(
+                i as u8, out.covenant_auth_input, &out.covenant_id,
+            ))?;
+        }
     }
 
     Ok(w.written())
@@ -1532,12 +1594,18 @@ pub fn parse_signed_pskt_v2(data: &[u8], tx: &mut Transaction) -> Result<(), Psk
         return Err(PsktError::InvalidMagic);
     }
     let version = r.read_u8()?;
-    if version != 0x02 && version != FORMAT_VERSION_V3 {
+    if version != 0x02 && version != FORMAT_VERSION_V3 && version != FORMAT_VERSION_VAULT && version != 6 && version != 7 {
         return Err(PsktError::UnsupportedVersion);
     }
-    let _flags = r.read_u8()?; // 0x00=partial, 0x01=fully signed
+    let flags = r.read_u8()?;
+    if version == FORMAT_VERSION_VAULT && flags > 1 { return Err(PsktError::InvalidVaultSigningContext); } // 0x00=partial, 0x01=fully signed
 
     // Global
+    if version == 6 || version == 7 {
+        let network = r.read_u8()?;
+        if network > 1 || flags > 1 { return Err(PsktError::InvalidVaultSigningContext); }
+        tx.funding_network = network + 1;
+    }
     tx.version = r.read_u16_le()?;
     let ni = r.read_u8()? as usize;
     let no = r.read_u8()? as usize;
@@ -1591,7 +1659,7 @@ pub fn parse_signed_pskt_v2(data: &[u8], tx: &mut Transaction) -> Result<(), Psk
         }
 
         // Redeem script for P2SH round-trip (v3: u16 LE, v2: u8)
-        let rs_len = if version == FORMAT_VERSION_V3 {
+        let rs_len = if version == FORMAT_VERSION_V3 || version == FORMAT_VERSION_VAULT || version == 6 || version == 7 {
             r.read_u16_le()? as usize
         } else {
             r.read_u8()? as usize
@@ -1600,6 +1668,13 @@ pub fn parse_signed_pskt_v2(data: &[u8], tx: &mut Transaction) -> Result<(), Psk
             if rs_len > MAX_REDEEM_SIZE { return Err(PsktError::ScriptTooLong); }
             let rs = r.read_bytes(rs_len)?;
             tx.store_redeem(i, rs).map_err(|_| PsktError::ScriptTooLong)?;
+        }
+        if version == FORMAT_VERSION_VAULT {
+            tx.inputs[i].vault_signing_action = r.read_u8()?;
+            tx.inputs[i].vault_signing_chain = r.read_u8()?;
+            tx.inputs[i].vault_signing_index = r.read_u32_le()?;
+            tx.inputs[i].vault_signing_network=r.read_u8()?;
+            if tx.inputs[i].vault_signing_action==3 {tx.inputs[i].vault_signing_destination.copy_from_slice(r.read_bytes(36)?);}
         }
     }
 
@@ -1612,6 +1687,20 @@ pub fn parse_signed_pskt_v2(data: &[u8], tx: &mut Transaction) -> Result<(), Psk
         tx.outputs[i].script_public_key.script_len = sl;
         let sb = r.read_bytes(sl)?;
         tx.outputs[i].script_public_key.script[..sl].copy_from_slice(sb);
+    }
+
+    if version == 7 {
+        tx.network_paths = true;
+        for input in &mut tx.inputs[..tx.num_inputs] {
+            input.derivation_chain = r.read_u8()?;
+            input.network_derivation_index = u32::from_le_bytes(r.read_bytes(4)?.try_into().unwrap());
+        }
+        for output in &mut tx.outputs[..tx.num_outputs] {
+            output.network_derivation = true;
+            output.derivation_chain = r.read_u8()?;
+            output.network_derivation_index = u32::from_le_bytes(r.read_bytes(4)?.try_into().unwrap());
+        }
+        validate_network_paths(tx)?;
     }
 
     // Stealth tweak trailer: if remaining bytes start with 0x53 ('S') + 32 bytes,
@@ -1630,6 +1719,10 @@ pub fn parse_signed_pskt_v2(data: &[u8], tx: &mut Transaction) -> Result<(), Psk
         let out_idx = r.read_u8()? as usize;
         let auth_input = r.read_u16_le()?;
         let cov_id = r.read_bytes(32)?;
+        if (version == FORMAT_VERSION_VAULT || version == 6 || version == 7) && (out_idx >= tx.num_outputs
+            || auth_input as usize >= tx.num_inputs || tx.outputs[out_idx].has_covenant) {
+            return Err(PsktError::InvalidVaultSigningContext);
+        }
         if out_idx < tx.num_outputs {
             tx.outputs[out_idx].has_covenant = true;
             tx.outputs[out_idx].covenant_auth_input = auth_input;
@@ -1637,6 +1730,16 @@ pub fn parse_signed_pskt_v2(data: &[u8], tx: &mut Transaction) -> Result<(), Psk
         }
     }
 
+    if version == 6 || version == 7 {
+        if r.remaining() != 0 { return Err(PsktError::InvalidVaultSigningContext); }
+        validate_funding_context(tx)?;
+    }
+    if version == FORMAT_VERSION_VAULT {
+        if r.remaining() != 0 { return Err(PsktError::InvalidVaultSigningContext); }
+        super::vault_signing::validate_request(tx)?;
+    } else {
+        super::vault_signing::validate_legacy_inputs(tx)?;
+    }
     Ok(())
 }
 
@@ -2174,4 +2277,76 @@ pub fn run_pskt_tests() -> (u32, u32) {
     if test_v1_legacy_signing_path() { passed += 1; }
 
     (passed, total)
+}
+
+/// V6 is a standard-input funding review, never an alternate vault-spend route.
+fn validate_funding_context(tx: &Transaction) -> Result<(), PsktError> {
+    if !(1..=2).contains(&tx.funding_network) || tx.num_inputs == 0 || tx.num_outputs == 0
+        || tx.version > 1 || !tx.is_native() || tx.gas != 0 || tx.payload_len != 0 || tx.has_stealth_tweak {
+        return Err(PsktError::InvalidVaultSigningContext);
+    }
+    for input in &tx.inputs[..tx.num_inputs] {
+        let spk = &input.utxo_entry.script_public_key;
+        if input.vault_signing_action != 0 || input.redeem_script_len != 0 || spk.version != 0
+            || spk.script_len != 34 || spk.script[0] != 0x20 || spk.script[33] != 0xac {
+            return Err(PsktError::InvalidVaultSigningContext);
+        }
+    }
+    for output in &tx.outputs[..tx.num_outputs] {
+        let spk = &output.script_public_key;
+        let p2pk = spk.script_len == 34 && spk.script[0] == 0x20 && spk.script[33] == 0xac;
+        let p2sh = spk.script_len == 35 && spk.script[0] == 0xaa && spk.script[1] == 0x20 && spk.script[34] == 0x87;
+        if spk.version != 0 || !(p2pk || p2sh) { return Err(PsktError::InvalidVaultSigningContext); }
+    }
+    Ok(())
+}
+
+/// Validate every untrusted path before producing any signature.
+fn validate_network_paths(tx: &Transaction) -> Result<(), PsktError> {
+    validate_funding_context(tx)?;
+    if !tx.network_paths { return Err(PsktError::InvalidVaultSigningContext); }
+    for input in &tx.inputs[..tx.num_inputs] {
+        if !(1..=2).contains(&input.derivation_chain) || input.network_derivation_index >= 0x8000_0000 {
+            return Err(PsktError::InvalidVaultSigningContext);
+        }
+    }
+    for output in &tx.outputs[..tx.num_outputs] {
+        if output.network_derivation_index >= 0x8000_0000 || !(output.derivation_chain==2
+            || (output.derivation_chain==0 && output.network_derivation_index==0)) {
+            return Err(PsktError::InvalidVaultSigningContext);
+        }
+    }
+    Ok(())
+}
+
+fn sign_network_transaction(tx: &mut Transaction, seed: &[u8;64], sighash_type: SigHashType) -> Result<usize, PsktError> {
+    use super::{bip32, sighash};
+    validate_network_paths(tx)?;
+    if sighash_type.to_byte() != 1 { return Err(PsktError::InvalidVaultSigningContext); }
+    let account=bip32::derive_account_key(seed).map_err(|_| PsktError::AccountDerivationFailed)?;
+    for (i,input) in tx.inputs[..tx.num_inputs].iter().enumerate() {
+        let key=bip32::derive_child(&account, (input.derivation_chain-1) as u32)
+            .and_then(|chain| bip32::derive_child(&chain, input.network_derivation_index))
+            .map_err(|_| PsktError::InputKeyDerivationFailed(i as u8))?;
+        let pk=key.public_key_x_only().map_err(|_| PsktError::InputKeyDerivationFailed(i as u8))?;
+        if input.utxo_entry.script_public_key.script[1..33] != pk { return Err(PsktError::InvalidVaultSigningContext); }
+    }
+    for output in &tx.outputs[..tx.num_outputs] {
+        if output.derivation_chain==2 && !verified_change_output(output,&account) { return Err(PsktError::InvalidVaultSigningContext); }
+    }
+    for i in 0..tx.num_inputs {
+        let input=&tx.inputs[i];
+        let key=bip32::derive_child(&account,(input.derivation_chain-1) as u32)
+            .and_then(|chain| bip32::derive_child(&chain,input.network_derivation_index))
+            .map_err(|_| PsktError::InputKeyDerivationFailed(i as u8))?;
+        let sig=sighash::sign_input(tx,i,key.private_key_bytes(),sighash_type)
+            .map_err(|_| PsktError::InputSignatureFailed(i as u8))?;
+        let input=&mut tx.inputs[i];
+        input.signature=sig.bytes; input.sig_len=64; input.sighash_type=1;
+        input.sigs[0].signature=sig.bytes; input.sigs[0].sighash_type=1;
+        input.sigs[0].pubkey_pos=0; input.sigs[0].present=true;
+        input.sigs[0].pubkey_compressed=key.public_key_compressed().map_err(|_| PsktError::InputKeyDerivationFailed(i as u8))?;
+        input.sig_count=1;
+    }
+    Ok(tx.num_inputs)
 }

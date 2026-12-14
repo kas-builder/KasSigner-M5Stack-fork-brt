@@ -348,10 +348,19 @@ pub struct TransactionInput {
     /// see the same PSKT they sent, plus our additions. Empty for KSPT flow.
     pub incoming_partial_sigs: [IncomingPartialSig; MAX_SIGS_PER_INPUT],
     pub incoming_partial_sigs_count: u8,
+    /// KSPT v5 vault-only context. Zero action means absent; all fields are
+    /// primitives so Transaction::new/clear retain their zero-initialization invariant.
+    pub vault_signing_action: u8,
+    pub vault_signing_chain: u8,
+    pub vault_signing_index: u32,
+    pub vault_signing_network: u8,
+    pub vault_signing_destination: [u8;36],
     /// KSPT v4 wallet derivation hint. Chain: 0 = absent, 1 = receive, 2 = change.
     /// The hint is untrusted until its derived script is checked against this input.
     pub derivation_chain: u8,
     pub derivation_index: u16,
+    /// KSPT v7 non-hardened child index; v4 retains its existing encoding.
+    pub network_derivation_index: u32,
 }
 
 // ─── Transaction Output ───────────────────────────────────────────────
@@ -370,6 +379,9 @@ pub struct TransactionOutput {
     /// The hint is untrusted until its derived script is checked against this output.
     pub derivation_chain: u8,
     pub derivation_index: u16,
+    /// KSPT v7 non-hardened child index; v4 retains its existing encoding.
+    pub network_derivation_index: u32,
+    pub network_derivation: bool,
 }
 
 // ─── Transaction ──────────────────────────────────────────────────────
@@ -383,6 +395,9 @@ pub const REDEEM_POOL_SIZE: usize = 2048;
 #[derive(Debug)]
 /// A complete Kaspa transaction with inputs, outputs, and metadata.
 pub struct Transaction {
+    /// Explicit v6 display context: 0 legacy, 1 mainnet, 2 Testnet 10. Not signed consensus data.
+    pub funding_network: u8,
+    pub network_paths: bool,
     pub version: u16,
     pub inputs: [TransactionInput; MAX_INPUTS],
     pub num_inputs: usize,

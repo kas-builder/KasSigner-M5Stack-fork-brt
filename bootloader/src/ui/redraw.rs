@@ -464,10 +464,11 @@ pub fn redraw_screen(
                         ad.demo_tx.fee(), &mut fee_buf_fmt);
                     let amt_str = core::str::from_utf8(&amt_buf[..amt_len]).unwrap_or("?.??");
                     let fee_str = core::str::from_utf8(&fee_buf_fmt[..fee_len]).unwrap_or("?.??");
+                    let unit=if (ad.demo_tx.inputs[0].vault_signing_action!=0 && ad.demo_tx.inputs[0].vault_signing_network==1) || ad.demo_tx.funding_network==2 {"TKAS"} else {"KAS"};
                     let mut amt_kas: heapless::String<24> = heapless::String::new();
-                    core::fmt::Write::write_fmt(&mut amt_kas, format_args!("{amt_str} KAS")).ok();
+                    core::fmt::Write::write_fmt(&mut amt_kas, format_args!("{amt_str} {unit}")).ok();
                     let mut fee_kas: heapless::String<24> = heapless::String::new();
-                    core::fmt::Write::write_fmt(&mut fee_kas, format_args!("{fee_str} KAS")).ok();
+                    core::fmt::Write::write_fmt(&mut fee_kas, format_args!("{fee_str} {unit}")).ok();
 
                     // Detect multisig or covenant P2SH
                     let has_multisig = (0..ad.demo_tx.num_inputs).any(|i| {
@@ -482,7 +483,8 @@ pub fn redraw_screen(
                         let (present, required) = wallet::pskt::signature_status(&ad.demo_tx);
                         boot_display.draw_confirm_send_multisig(&amt_kas, &fee_kas, present, required);
                     } else if has_covenant {
-                        boot_display.draw_confirm_send_covenant(&amt_kas, &fee_kas);
+                        let review=wallet::vault_signing::review(&ad.demo_tx).ok();
+                        boot_display.draw_confirm_send_covenant(&amt_kas, &fee_kas, review.as_ref().map(|r|r.action));
                     } else {
                         boot_display.draw_confirm_send_screen(&amt_kas, &fee_kas);
                     }
