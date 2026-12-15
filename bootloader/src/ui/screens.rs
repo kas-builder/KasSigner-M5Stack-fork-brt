@@ -597,9 +597,10 @@ pub fn draw_tx_page(&mut self, tx: &crate::wallet::transaction::Transaction, pag
                     (320 - aw) / 2, 75, amount_color);
 
                 // Encode destination as a proper kaspa: address when possible.
-                // Two cases we know how to render as bech32:
+                // Three cases we know how to render as bech32:
                 //   1. P2PK (standard single-key):  OP_DATA_32 <32B pk> OP_CHECKSIG   (len 34)
                 //   2. P2SH (multisig-funded etc.): OP_BLAKE2B OP_DATA_32 <32B hash> OP_EQUAL (len 35)
+                //   3. P2PK-ECDSA: OP_DATA_33 <33B compressed pk> OP_CHECKSIGECDSA (len 35)
                 // Anything else falls back to a truncated script hex — legitimately
                 // unknown output shape.
                 let is_p2pk = spk.script_len == 34
@@ -609,23 +610,23 @@ pub fn draw_tx_page(&mut self, tx: &crate::wallet::transaction::Transaction, pag
                     && spk.script[1] == 0x20
                     && spk.script[34] == 0x87;
 
-                if is_p2pk || is_p2sh {
-                    let mut key_or_hash = [0u8; 32];
-                    // P2PK carries the pubkey at [1..33]; P2SH carries the
-                    // script-hash at [2..34]. Both are 32 bytes, both feed
-                    // the same bech32 encoder with the corresponding
-                    // AddressType prefix byte.
-                    let (addr_type, src_start) = if is_p2pk {
-                        (wallet::address::AddressType::P2PK, 1usize)
+                let is_ecdsa = spk.script_len == 35
+                    && spk.script[0] == 0x21 && spk.script[34] == 0xAB
+                    && matches!(spk.script[1], 0x02 | 0x03);
+
+                if is_p2pk || is_p2sh || is_ecdsa {
+                    let (addr_type, key_or_hash) = if is_p2pk {
+                        (wallet::address::AddressType::P2PK, &spk.script[1..33])
+                    } else if is_ecdsa {
+                        (wallet::address::AddressType::P2PK_ECDSA, &spk.script[1..34])
                     } else {
-                        (wallet::address::AddressType::P2SH, 2usize)
+                        (wallet::address::AddressType::P2SH, &spk.script[2..34])
                     };
-                    key_or_hash.copy_from_slice(&spk.script[src_start..src_start + 32]);
 
                     let mut addr_buf = [0u8; wallet::address::MAX_ADDR_LEN];
                     let addr = if tx.funding_network != 0 {
-                        wallet::address::encode_network_address(&key_or_hash, addr_type, tx.funding_network == 2, &mut addr_buf)
-                    } else { wallet::address::encode_address_str(&key_or_hash, addr_type, &mut addr_buf) };
+                        wallet::address::encode_network_address(key_or_hash, addr_type, tx.funding_network == 2, &mut addr_buf)
+                    } else { wallet::address::encode_address_str(key_or_hash, addr_type, &mut addr_buf) };
 
                     // Tag line above the address: "To P2SH:" helps the
                     // signer see at a glance that funds are going to a

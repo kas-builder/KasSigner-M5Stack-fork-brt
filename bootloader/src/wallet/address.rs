@@ -29,7 +29,7 @@
 const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
 
 /// Maximum address length buffer
-pub const MAX_ADDR_LEN: usize = 72;
+pub const MAX_ADDR_LEN: usize = 73;
 
 /// Kaspa address type
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -73,7 +73,7 @@ pub fn encode_p2pk(pubkey: &[u8; 32], out: &mut [u8; MAX_ADDR_LEN]) -> usize {
 }
 
 /// Encode address and return as str slice
-pub fn encode_address_str<'a>(pubkey: &[u8; 32], addr_type: AddressType, buf: &'a mut [u8; MAX_ADDR_LEN]) -> &'a str {
+pub fn encode_address_str<'a>(pubkey: &[u8], addr_type: AddressType, buf: &'a mut [u8; MAX_ADDR_LEN]) -> &'a str {
     let len = encode_address(pubkey, addr_type, buf);
     core::str::from_utf8(&buf[..len]).unwrap_or("kaspa:error")
 }
@@ -316,11 +316,11 @@ pub fn run_address_tests() -> (usize, usize) {
 pub(crate) fn encode_vault_address<'a>(key: &[u8;32], testnet: bool, out: &'a mut [u8;MAX_ADDR_LEN]) -> &'a str {
     encode_network_address(key, AddressType::P2PK, testnet, out)
 }
-/// Standard P2PK/P2SH display using the explicitly supplied network context.
-pub(crate) fn encode_network_address<'a>(key: &[u8;32], kind: AddressType, testnet: bool, out: &'a mut [u8;MAX_ADDR_LEN]) -> &'a str {
+/// Standard P2PK/P2SH/ECDSA display using the explicitly supplied network context.
+pub(crate) fn encode_network_address<'a>(key: &[u8], kind: AddressType, testnet: bool, out: &'a mut [u8;MAX_ADDR_LEN]) -> &'a str {
     let prefix: &[u8]=if testnet {b"kaspatest"} else {b"kaspa"};
-    let mut payload=[0u8;34];payload[0]=kind as u8;payload[1..33].copy_from_slice(key);
-    let mut data=[0u8;56];let n=convert_bits_8to5(&payload,33,&mut data);
+    let mut payload=[0u8;34];payload[0]=kind as u8;payload[1..1+key.len()].copy_from_slice(key);
+    let mut data=[0u8;56];let n=convert_bits_8to5(&payload,1+key.len(),&mut data);
     let checksum=create_checksum(prefix,&data[..n]);
     out[..prefix.len()].copy_from_slice(prefix);out[prefix.len()]=b':';let mut at=prefix.len()+1;
     for &v in &data[..n] {out[at]=CHARSET[v as usize];at+=1;}

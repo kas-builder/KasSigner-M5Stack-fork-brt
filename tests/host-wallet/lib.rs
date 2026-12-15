@@ -30,6 +30,17 @@ mod tests {
         }
     }
     #[test]
+    fn ecdsa_display_preserves_all_33_bytes() {
+        use wallet::address::{AddressType, MAX_ADDR_LEN, encode_address_str, encode_network_address};
+        let key: [u8;33] = hex::decode("02f1d3780546da20728ea8a1f5e5e51b8438002cd7c8382aafa7ddf680e12557e4")
+            .unwrap().try_into().unwrap();
+        let mut buf = [0;MAX_ADDR_LEN];
+        let expected = "kaspa:qyp0r5mcq4rd5grj3652ra09u5dcgwqq9ntuswp247nama5quyj40eq03sc2dkx";
+        assert_eq!(encode_address_str(&key,AddressType::P2PK_ECDSA,&mut buf),expected);
+        assert_eq!(encode_network_address(&key,AddressType::P2PK_ECDSA,false,&mut buf),expected);
+        assert_eq!(encode_network_address(&key,AddressType::P2PK_ECDSA,true,&mut buf).len(),73);
+    }
+    #[test]
     fn existing_derivation_and_crypto_regressions() {
         for (passed, total) in [
             wallet::bip32::run_bip32_tests(),
@@ -63,7 +74,7 @@ pub fn funding_review(tx: &wallet::transaction::Transaction) -> serde_json::Valu
         let spk = &output.script_public_key;
         let (kind, start) = if spk.script_len == 35 { (wallet::address::AddressType::P2SH, 2) }
             else { (wallet::address::AddressType::P2PK, 1) };
-        let key = spk.script[start..start+32].try_into().unwrap();
+        let key: [u8;32] = spk.script[start..start+32].try_into().unwrap();
         let mut buf = [0; wallet::address::MAX_ADDR_LEN];
         wallet::address::encode_network_address(&key, kind, tx.funding_network == 2, &mut buf).to_string()
     }).collect();
