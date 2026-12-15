@@ -169,21 +169,28 @@ cargo run --manifest-path tools/Cargo.toml --bin gen-hash -- \
 
 ## 4. Flash — M5Stack CoreS3 / CoreS3 Lite
 
+### Established local workflow: development build
+
+Bailey's local M5 runs an **unsigned development build**. This is the established workflow, including the ECDSA destination-display update tested on December 15, 2026. Do not assume this device uses the production release installer or request a firmware-signing key for this workflow.
+
+Development builds verify the converged code hash at boot. They do not authenticate a developer firmware signature; wallet transaction signing is unchanged. Use the existing development build script so the executable and generated firmware_hash.rs agree. Do not use skip-tests.
+
+With USB connected, hold the bottom RESET button until the internal green LED lights up, then release to enter download mode. From the repository root:
+
 ```bash
-cd bootloader
-cargo run --release --no-default-features --features m5stack,skip-tests
+# On this Mac, load the existing installed ESP toolchain environment.
+source "$HOME/export-esp.sh" &&
+./tools/build_with_hash.sh development --board m5stack &&
+espflash flash --chip esp32s3 bootloader/target/xtensa-esp32s3-none-elf/release/kassigner-bootloader
 ```
 
-Or from Docker binary:
+The last command flashes the connected device. To build/check without flashing, run only the source and build commands. If toolchain selection differs between shells, the local verification pass used RUSTUP_TOOLCHAIN=esp-kassigner for the build script; use the same installed toolchain consistently through convergence and flashing.
 
-```bash
-docker create --name ks-extract kassigner-build:latest
-docker cp ks-extract:/build/kassigner-m5stack.bin kassigner-m5stack.bin
-docker rm ks-extract
+No .release-signing-key-path file, --key argument, or Install.sh invocation is needed for this development flow. BuildAndFlash.sh and Install.sh implement a separate authenticated production-release workflow; do not substitute them without an explicit request to switch workflows. Production/eFuse procedures elsewhere in this guide are separate from this local setup.
 
-python3 -m esptool --port /dev/cu.usbmodem21201 write_flash 0x10000 kassigner-m5stack.bin
-espflash monitor
-```
+### Known Testnet 10 limitation
+
+The current M5 network-bound parser rejects Testnet 10 payments to ECDSA destinations, including Tangem addresses, before signing with InvalidVaultSigningContext. This limitation is intentionally retained at the user's request. Mainnet payments to Tangem addresses have been verified on the physical M5, including full destination-address display. Native Tangem signing in the iOS app supports both Mainnet and Testnet 10. This documentation update makes no firmware behavior changes.
 
 ## 5. Build KasSee Web (Companion Wallet)
 
