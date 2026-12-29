@@ -21,3 +21,6 @@ pub mod vault_signing;
 
 #[path = "../../bootloader/src/wallet/address.rs"]
 pub mod address;
+
+#[path = "../../bootloader/src/wallet/xpub.rs"]
+pub mod xpub;

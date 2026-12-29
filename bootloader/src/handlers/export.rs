@@ -297,6 +297,11 @@ pub fn handle_export_touch(
                         }
                     }
                     crate::app::input::AppState::ExportKpub => {
+                        let payload = &ad.kpub_data[..ad.kpub_len];
+                        if payload.starts_with(b"kip22:") || payload.starts_with(b"kip22m:") {
+                            ad.app.state = crate::app::input::AppState::WatchOnlyMenu;
+                            return Some(true);
+                        }
                         // Full-screen QR: any tap (including back zone) goes to popup or advances
                         if ad.kpub_user_nframes == 1 {
                             // Single frame: tap anywhere → popup (save/back)
@@ -602,7 +607,13 @@ pub fn handle_export_touch(
                             if let Some(item) = tapped_item {
                                 needs_redraw = true;
                                 match item {
-                                    0 => {
+                                    0 | 2 | 3 => {
+                                        let kip22 = item != 0;
+                                        if kip22 && (!ad.seed_loaded || !matches!(ad.word_count, 12 | 24)
+                                            || !ad.seed_mgr.active_slot().is_some_and(|slot| !slot.is_raw_key())) {
+                                            boot_display.draw_rejected_screen("Select an HD seed");
+                                            return Some(false);
+                                        }
                                         // kpub as QR (multi-frame)
                                         ad.kpub_nframes = 0;
                                         ad.kpub_user_nframes = 0;
@@ -621,7 +632,20 @@ pub fn handle_export_touch(
                                             wallet::bip39::seed_from_mnemonic_24(&m24, pp)
                                         };
                                         let mut kpub_buf = [0u8; wallet::xpub::KPUB_MAX_LEN];
-                                        match wallet::xpub::derive_and_serialize_kpub(&seed_bytes.bytes, &mut kpub_buf) {
+                                        let mut seed_bytes = seed_bytes;
+                                        let result = if kip22 {
+                                            wallet::xpub::derive_kip22_qr(&seed_bytes.bytes, item == 3, &mut kpub_buf)
+                                        } else {
+                                            wallet::xpub::derive_and_serialize_kpub(&seed_bytes.bytes, &mut kpub_buf)
+                                        };
+                                        if kip22 {
+                                            for byte in &mut seed_bytes.bytes {
+                                                unsafe { core::ptr::write_volatile(byte, 0); }
+                                            }
+                                            ad.kpub_user_nframes = 1;
+                                            ad.kpub_manual_frames = false;
+                                        }
+                                        match result {
                                             Ok(len) => {
                                                 ad.kpub_len = len;
                                                 ad.kpub_data[..len].copy_from_slice(&kpub_buf[..len]);

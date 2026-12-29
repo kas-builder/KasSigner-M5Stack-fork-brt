@@ -457,8 +457,16 @@ pub fn redraw_screen(
                 }
                 crate::app::input::AppState::ConfirmTx => {
                     let mut amt_buf = [0u8; 20];
+                    let recipient_total = if ad.demo_tx.kip22 {
+                        ad.demo_tx.outputs[..ad.demo_tx.num_outputs].iter()
+                            .filter(|output| output.derivation_chain == 0)
+                            .map(|output| output.value)
+                            .sum()
+                    } else {
+                        ad.demo_tx.outputs.first().map_or(0, |output| output.value)
+                    };
                     let amt_len = wallet::transaction::Transaction::format_kas(
-                        ad.demo_tx.outputs[0].value, &mut amt_buf);
+                        recipient_total, &mut amt_buf);
                     let mut fee_buf_fmt = [0u8; 20];
                     let fee_len = wallet::transaction::Transaction::format_kas(
                         ad.demo_tx.fee(), &mut fee_buf_fmt);
@@ -479,7 +487,9 @@ pub fn redraw_screen(
                         let (st, ms) = wallet::pskt::analyze_input_script(&ad.demo_tx, i);
                         st == wallet::transaction::ScriptType::P2SH && ms.is_none()
                     });
-                    if has_multisig {
+                    if ad.demo_tx.kip22 {
+                        boot_display.draw_confirm_kip22(&amt_kas, &fee_kas);
+                    } else if has_multisig {
                         let (present, required) = wallet::pskt::signature_status(&ad.demo_tx);
                         boot_display.draw_confirm_send_multisig(&amt_kas, &fee_kas, present, required);
                     } else if has_covenant {

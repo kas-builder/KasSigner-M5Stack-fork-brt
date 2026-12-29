@@ -238,6 +238,19 @@ pub fn derive_and_serialize_kpub(
     Ok(len)
 }
 
+/// Public-only account QR for the selected KasSigner-iOS network.
+pub fn derive_kip22_qr(seed: &[u8; 64], mainnet: bool, out: &mut [u8; KPUB_MAX_LEN]) -> Result<usize, Bip32Error> {
+    let path = super::bip32::KIP22_ACCOUNT_PATH;
+    let parent = derive_path(seed, &path[..2])?.public_key_compressed()?;
+    let account = derive_path(seed, &path)?;
+    let len = serialize_kpub(&account, &parent, path[2], out)?;
+    let prefix: &[u8] = if mainnet { b"kip22m:" } else { b"kip22:" };
+    if len + prefix.len() > out.len() { return Err(Bip32Error::InvalidKey); }
+    out.copy_within(..len, prefix.len());
+    out[..prefix.len()].copy_from_slice(prefix);
+    Ok(len + prefix.len())
+}
+
 /// Derive the account-level extended key at m/44'/111111'/0' and
 /// produce the **raw 78-byte serialized payload** (same layout as the
 /// base58-decoded body of a legacy kpub string, without the base58

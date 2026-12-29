@@ -27,7 +27,7 @@ fn main() {
                 .map_err(|e| e.to_string())?;
             let mut tx = Box::new(wallet::transaction::Transaction::new());
             match request.get(4) {
-                Some(2 | 3 | 5 | 6 | 7) => wallet::pskt::parse_signed_pskt_v2(&request, &mut tx),
+                Some(2 | 3 | 5 | 6 | 7 | 8) => wallet::pskt::parse_signed_pskt_v2(&request, &mut tx),
                 _ => wallet::pskt::parse_pskt(&request, &mut tx),
             }
             .map_err(|e| format!("parse: {e:?}"))?;
@@ -54,6 +54,13 @@ fn main() {
                 wallet::pskt::sign_transaction_in_place(
                     &mut tx,
                     &[0; 32],
+                    wallet::transaction::SigHashType::All,
+                )
+            } else if tx.kip22 {
+                let slot = active.ok_or("Missing active seed")?;
+                wallet::pskt::sign_transaction_multi_addr(
+                    &mut tx,
+                    &seeds[slot].0,
                     wallet::transaction::SigHashType::All,
                 )
             } else if case["api"].as_str() == Some("multiaddr") {

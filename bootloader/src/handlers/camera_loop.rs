@@ -404,10 +404,27 @@ fn process_confirmed_qr(
     } else if len >= 4 && &data[..4] == b"KSPT" {
         // KSPT transaction — check version
         let pskt_version = if len >= 5 { data[4] } else { 0x01 };
-        if pskt_version == 0x02 || pskt_version == 0x03 || pskt_version == 0x05 || pskt_version == 0x06 || pskt_version == 0x07 {
+        if pskt_version == 0x02 || pskt_version == 0x03 || pskt_version == 0x05 || pskt_version == 0x06 || pskt_version == 0x07 || pskt_version == 0x08 {
             // v2/v3 KSPT: partially signed (from another signer)
             match wallet::pskt::parse_signed_pskt_v2(data, &mut ad.demo_tx) {
                 Ok(()) => {
+                    if ad.demo_tx.kip22 {
+                        let verified = ad.seed_mgr.active_slot().is_some_and(|slot| {
+                            if slot.is_raw_key() || ad.word_count == 0 {
+                                return false;
+                            }
+                            let seed = crate::app::signing::derive_seed(
+                                &ad.mnemonic_indices, ad.word_count, slot.passphrase_str());
+                            wallet::pskt::validate_kip22_ownership(&ad.demo_tx, &seed.bytes).is_ok()
+                        });
+                        if !verified {
+                            boot_display.draw_tx_error_screen("Invalid KIP-22", "Check the active seed");
+                            sound::beep_error(delay);
+                            ad.app.state = crate::app::input::AppState::Rejected;
+                            ad.needs_redraw = false;
+                            return;
+                        }
+                    }
                     ad.tx_input_format = crate::app::data::TxInputFormat::KsptV2;
                     let (present, required) = wallet::pskt::signature_status(&ad.demo_tx);
                     ad.tx_sigs_present = present;
@@ -425,7 +442,8 @@ fn process_confirmed_qr(
                         boot_display.draw_tx_error_screen("Use vault signing", "Update companion app");
                     } else if matches!(e,wallet::pskt::PsktError::InvalidVaultSigningContext) {
                         boot_display.draw_tx_error_screen("Invalid request", "Script check failed");
-                    } else if pskt_version==0x05 || pskt_version==0x06 || pskt_version==0x07 {boot_display.draw_tx_error_screen("Invalid vault", "Request rejected");}
+                    } else if pskt_version==0x08 {boot_display.draw_tx_error_screen("Invalid KIP-22", "Request rejected");}
+                    else if pskt_version==0x05 || pskt_version==0x06 || pskt_version==0x07 {boot_display.draw_tx_error_screen("Invalid vault", "Request rejected");}
                     else {boot_display.draw_tx_error_screen("Too many UTXOs", "Consolidate first");}
                     sound::beep_error(delay);
                     ad.app.state = crate::app::input::AppState::Rejected;

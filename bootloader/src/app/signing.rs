@@ -722,7 +722,7 @@ pub fn handle_signing_step(
                                 let (st, _) = wallet::pskt::analyze_input_script(&ad.demo_tx, i);
                                 st == wallet::transaction::ScriptType::Multisig || st == wallet::transaction::ScriptType::P2SH
                             });
-                            if has_multisig {
+                            if has_multisig && !ad.demo_tx.kip22 {
                                 // Multisig: sign with ALL loaded seed slots
                                 match sign_and_serialize_multisig(
                                     &mut ad.demo_tx, &ad.seed_mgr,
@@ -857,7 +857,7 @@ pub fn handle_signing_step(
                         st == wallet::transaction::ScriptType::Multisig
                             || st == wallet::transaction::ScriptType::P2SH
                     });
-                    if !is_multisig {
+                    if !is_multisig || ad.demo_tx.kip22 {
                         ad.signed_qr_large = false;
                         ad.signed_qr_mode = 0;
                         ad.signed_qr_nframes = 0;

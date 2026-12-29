@@ -6,10 +6,33 @@ macro_rules! log {
     ($($argument:tt)*) => {};
 }
 pub mod wallet;
+#[path = "../../bootloader/src/qr/payload.rs"]
+pub mod qr_payload;
+pub mod qr {
+    pub use crate::qr_payload as payload;
+}
 
 #[cfg(test)]
 mod tests {
     use super::wallet;
+    #[test]
+    fn kip22_qr_exports_only_the_purpose_22_public_key() {
+        let mut buf = [0; wallet::xpub::KPUB_MAX_LEN];
+        let len = wallet::xpub::derive_kip22_qr(&[7; 64], false, &mut buf).unwrap();
+        let label = core::str::from_utf8(&buf[..len]).unwrap();
+        let key = label.strip_prefix("kip22:").unwrap();
+        let encoded = wallet::xpub::import_kpub(key.as_bytes()).unwrap();
+        let expected = wallet::bip32::derive_path(&[7; 64], &wallet::bip32::KIP22_ACCOUNT_PATH)
+            .unwrap().to_xpub().unwrap();
+        assert_eq!(encoded.pubkey, expected.pubkey);
+        assert_eq!(encoded.chain_code, expected.chain_code);
+        let len = wallet::xpub::derive_kip22_qr(&[7; 64], true, &mut buf).unwrap();
+        let key = buf[..len].strip_prefix(b"kip22m:").unwrap();
+        let mainnet = wallet::xpub::import_kpub(key).unwrap();
+        assert_eq!(mainnet.pubkey, expected.pubkey);
+        assert_eq!(mainnet.chain_code, expected.chain_code);
+    }
+
     #[test]
     fn existing_kspt_regressions() {
         let (passed, total) = wallet::pskt::run_pskt_tests();

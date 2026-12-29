@@ -501,6 +501,11 @@ const KASPA_ACCOUNT_PATH: [u32; 3] = [
     0 | HARDENED_BIT,        // account 0
 ];
 
+/// Purpose-22 account zero, shared by export and signing.
+pub const KIP22_ACCOUNT_PATH: [u32; 3] = [
+    22 | HARDENED_BIT, 111_111 | HARDENED_BIT, HARDENED_BIT,
+];
+
 /// Derive the Kaspa account key at m/44'/111111'/0'.
 /// This is expensive (3 hardened derivations with HMAC-SHA512 each),
 /// but only needs to be done once per seed load.

@@ -398,6 +398,7 @@ pub struct Transaction {
     /// Explicit v6 display context: 0 legacy, 1 mainnet, 2 Testnet 10. Not signed consensus data.
     pub funding_network: u8,
     pub network_paths: bool,
+    pub kip22: bool,
     pub version: u16,
     pub inputs: [TransactionInput; MAX_INPUTS],
     pub num_inputs: usize,

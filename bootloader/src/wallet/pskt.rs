@@ -758,6 +758,7 @@ pub fn sign_transaction_multi_addr(
     seed: &[u8; 64],
     sighash_type: SigHashType,
 ) -> Result<usize, PsktError> {
+    if tx.kip22 { return sign_kip22_transaction(tx, seed, sighash_type); }
     if tx.network_paths { return sign_network_transaction(tx, seed, sighash_type); }
     super::vault_signing::validate_legacy_inputs(tx)?;
     use super::sighash;
@@ -1483,12 +1484,13 @@ pub fn signature_status(tx: &Transaction) -> (u8, u8) {
 pub fn serialize_signed_pskt_v2(tx: &Transaction, output: &mut [u8]) -> Result<usize, PsktError> {
     let vault_context = (0..tx.num_inputs).any(|i| tx.inputs[i].vault_signing_action != 0);
     if vault_context { super::vault_signing::validate_request(tx)?; }
-    if tx.funding_network != 0 { validate_funding_context(tx)?; }
+    if tx.kip22 { validate_kip22(tx)?; }
+    else if tx.funding_network != 0 { validate_funding_context(tx)?; }
     let mut w = ByteWriter::new(output);
 
     // Header: "KSPT" + version 0x03 + flags
     w.write_bytes(&PSKT_MAGIC)?;
-    w.write_u8(if tx.network_paths { 7 } else if vault_context { FORMAT_VERSION_VAULT } else if tx.funding_network != 0 { 6 } else { FORMAT_VERSION_V3 })?; // v3: u16 LE redeem_len
+    w.write_u8(if tx.kip22 { 8 } else if tx.network_paths { 7 } else if vault_context { FORMAT_VERSION_VAULT } else if tx.funding_network != 0 { 6 } else { FORMAT_VERSION_V3 })?; // v3: u16 LE redeem_len
     let fully = if is_fully_signed(tx) { 0x01u8 } else { 0x00u8 };
     w.write_u8(fully)?; // flags: 0x01 = fully signed, 0x00 = partial
     if tx.funding_network != 0 { w.write_u8(tx.funding_network - 1)?; }
@@ -1551,7 +1553,7 @@ pub fn serialize_signed_pskt_v2(tx: &Transaction, output: &mut [u8]) -> Result<u
     }
 
     if tx.network_paths {
-        validate_network_paths(tx)?;
+        if !tx.kip22 { validate_network_paths(tx)?; }
         for input in &tx.inputs[..tx.num_inputs] {
             w.write_u8(input.derivation_chain)?;
             w.write_bytes(&input.network_derivation_index.to_le_bytes())?;
@@ -1594,14 +1596,14 @@ pub fn parse_signed_pskt_v2(data: &[u8], tx: &mut Transaction) -> Result<(), Psk
         return Err(PsktError::InvalidMagic);
     }
     let version = r.read_u8()?;
-    if version != 0x02 && version != FORMAT_VERSION_V3 && version != FORMAT_VERSION_VAULT && version != 6 && version != 7 {
+    if version != 0x02 && version != FORMAT_VERSION_V3 && version != FORMAT_VERSION_VAULT && version != 6 && version != 7 && version != 8 {
         return Err(PsktError::UnsupportedVersion);
     }
     let flags = r.read_u8()?;
     if version == FORMAT_VERSION_VAULT && flags > 1 { return Err(PsktError::InvalidVaultSigningContext); } // 0x00=partial, 0x01=fully signed
 
     // Global
-    if version == 6 || version == 7 {
+    if matches!(version, 6..=8) {
         let network = r.read_u8()?;
         if network > 1 || flags > 1 { return Err(PsktError::InvalidVaultSigningContext); }
         tx.funding_network = network + 1;
@@ -1659,7 +1661,7 @@ pub fn parse_signed_pskt_v2(data: &[u8], tx: &mut Transaction) -> Result<(), Psk
         }
 
         // Redeem script for P2SH round-trip (v3: u16 LE, v2: u8)
-        let rs_len = if version == FORMAT_VERSION_V3 || version == FORMAT_VERSION_VAULT || version == 6 || version == 7 {
+        let rs_len = if version == FORMAT_VERSION_V3 || version == FORMAT_VERSION_VAULT || matches!(version, 6..=8) {
             r.read_u16_le()? as usize
         } else {
             r.read_u8()? as usize
@@ -1689,8 +1691,9 @@ pub fn parse_signed_pskt_v2(data: &[u8], tx: &mut Transaction) -> Result<(), Psk
         tx.outputs[i].script_public_key.script[..sl].copy_from_slice(sb);
     }
 
-    if version == 7 {
+    if matches!(version, 7 | 8) {
         tx.network_paths = true;
+        tx.kip22 = version == 8;
         for input in &mut tx.inputs[..tx.num_inputs] {
             input.derivation_chain = r.read_u8()?;
             input.network_derivation_index = u32::from_le_bytes(r.read_bytes(4)?.try_into().unwrap());
@@ -1699,6 +1702,12 @@ pub fn parse_signed_pskt_v2(data: &[u8], tx: &mut Transaction) -> Result<(), Psk
             output.network_derivation = true;
             output.derivation_chain = r.read_u8()?;
             output.network_derivation_index = u32::from_le_bytes(r.read_bytes(4)?.try_into().unwrap());
+        }
+        if tx.kip22 {
+            if flags != 0 || tx.inputs[..ni].iter().any(|input| input.sig_count != 0) || r.remaining() != 0 {
+                return Err(PsktError::InvalidVaultSigningContext);
+            }
+            return validate_kip22(tx);
         }
         validate_network_paths(tx)?;
     }
@@ -2347,6 +2356,132 @@ fn sign_network_transaction(tx: &mut Transaction, seed: &[u8;64], sighash_type: 
         input.sigs[0].pubkey_pos=0; input.sigs[0].present=true;
         input.sigs[0].pubkey_compressed=key.public_key_compressed().map_err(|_| PsktError::InputKeyDerivationFailed(i as u8))?;
         input.sig_count=1;
+    }
+    Ok(tx.num_inputs)
+}
+
+/// Version 8 accepts only a single native KIP-22 payment with explicit network context.
+fn validate_kip22(tx: &Transaction) -> Result<(), PsktError> {
+    let invalid = || PsktError::InvalidVaultSigningContext;
+    if !tx.kip22 || !tx.network_paths || !matches!(tx.funding_network, 1 | 2) || tx.version != 0
+        || !(1..=MAX_INPUTS).contains(&tx.num_inputs) || !(1..=MAX_OUTPUTS).contains(&tx.num_outputs)
+        || !tx.is_native()
+        || tx.locktime != 0 || tx.gas != 0 || tx.payload_len != 0 || tx.has_stealth_tweak {
+        return Err(invalid());
+    }
+    let mut total = 0u64;
+    for (index, input) in tx.inputs[..tx.num_inputs].iter().enumerate() {
+        let redeem = tx.redeem_bytes(index);
+        if !(1..=2).contains(&input.derivation_chain) || input.network_derivation_index >= 10_000
+            || input.sequence != 0 || input.sig_op_count != 1 || input.vault_signing_action != 0
+            || input.utxo_entry.amount == 0
+            || redeem.len() != 34 || redeem[0] != 0x20 || redeem[33] != 0xac
+            || !kip22_script_matches(&input.utxo_entry.script_public_key, redeem) {
+            return Err(invalid());
+        }
+        if tx.inputs[..index].iter().any(|other| {
+            other.previous_outpoint.transaction_id == input.previous_outpoint.transaction_id
+                && other.previous_outpoint.index == input.previous_outpoint.index
+        }) {
+            return Err(invalid());
+        }
+        total = total.checked_add(input.utxo_entry.amount)
+            .filter(|total| *total <= 9_007_199_254_740_991).ok_or_else(invalid)?;
+    }
+    let mut sum = 0u64;
+    let mut recipients = 0;
+    for output in &tx.outputs[..tx.num_outputs] {
+        let spk = &output.script_public_key;
+        let known = (spk.script_len == 34 && spk.script[0] == 0x20 && spk.script[33] == 0xac)
+            || (spk.script_len == 35 && spk.script[0..2] == [0xaa, 0x20] && spk.script[34] == 0x87)
+            || (spk.script_len == 35 && spk.script[0] == 0x21 && spk.script[34] == 0xab
+                && matches!(spk.script[1], 0x02 | 0x03)
+                && k256::PublicKey::from_sec1_bytes(&spk.script[1..34]).is_ok());
+        if !known || spk.version != 0 || output.has_covenant || output.value < 66_900 {
+            return Err(invalid());
+        }
+        match output.derivation_chain {
+            0 if output.network_derivation_index == 0 => recipients += 1,
+            2 if output.network_derivation_index < 10_000 => {}
+            _ => return Err(invalid()),
+        }
+        sum = sum.checked_add(output.value).ok_or_else(invalid)?;
+    }
+    if !(1..=4).contains(&recipients) || tx.num_outputs - recipients > 4 || sum >= total {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+fn kip22_script_matches(spk: &super::transaction::ScriptPublicKey, redeem: &[u8]) -> bool {
+    spk.version == 0 && spk.script_len == 35 && spk.script[..2] == [0xaa, 0x20]
+        && spk.script[34] == 0x87 && spk.script[2..34] == super::sighash::blake2b_hash(redeem)
+}
+
+pub fn validate_kip22_ownership(
+    tx: &Transaction, seed: &[u8; 64],
+) -> Result<super::bip32::ExtendedPrivKey, PsktError> {
+    use super::bip32;
+    validate_kip22(tx)?;
+    let account = bip32::derive_path(seed, &bip32::KIP22_ACCOUNT_PATH)
+        .map_err(|_| PsktError::AccountDerivationFailed)?;
+    for (index, input) in tx.inputs[..tx.num_inputs].iter().enumerate() {
+        let public = kip22_child(&account, u32::from(input.derivation_chain - 1),
+            input.network_derivation_index)
+            .and_then(|key| key.public_key_x_only())
+            .map_err(|_| PsktError::InputKeyDerivationFailed(index as _))?;
+        if tx.redeem_bytes(index)[1..33] != public {
+            return Err(PsktError::InputDerivationMismatch(index as _));
+        }
+    }
+    for (index, output) in tx.outputs[..tx.num_outputs].iter().enumerate() {
+        if output.derivation_chain == 2 {
+            let change = kip22_child(&account, 1, output.network_derivation_index)
+                .and_then(|key| key.public_key_x_only())
+                .map_err(|_| PsktError::ChangeDerivationMismatch(index as _))?;
+            let mut redeem = [0u8; 34];
+            redeem[0] = 0x20;
+            redeem[1..33].copy_from_slice(&change);
+            redeem[33] = 0xac;
+            if !kip22_script_matches(&output.script_public_key, &redeem) {
+                return Err(PsktError::ChangeDerivationMismatch(index as _));
+            }
+        }
+    }
+    Ok(account)
+}
+
+fn kip22_child(
+    account: &super::bip32::ExtendedPrivKey, chain: u32, index: u32,
+) -> Result<super::bip32::ExtendedPrivKey, super::bip32::Bip32Error> {
+    super::bip32::derive_child(account, chain)
+        .and_then(|key| super::bip32::derive_child(&key, index))
+}
+
+fn sign_kip22_transaction(tx: &mut Transaction, seed: &[u8; 64], sighash_type: SigHashType) -> Result<usize, PsktError> {
+    if tx.num_inputs > MAX_INPUTS || sighash_type.to_byte() != 1
+        || tx.inputs[..tx.num_inputs].iter().any(|input| input.sig_count != 0) {
+        return Err(PsktError::InvalidVaultSigningContext);
+    }
+    let account = validate_kip22_ownership(tx, seed)?;
+    let mut signatures = [[0u8; 64]; MAX_INPUTS];
+    for (index, signature) in signatures[..tx.num_inputs].iter_mut().enumerate() {
+        let input = &tx.inputs[index];
+        let key = kip22_child(&account, u32::from(input.derivation_chain - 1),
+            input.network_derivation_index)
+            .map_err(|_| PsktError::InputKeyDerivationFailed(index as _))?;
+        *signature = super::sighash::sign_input(tx, index, key.private_key_bytes(), sighash_type)
+            .map_err(|_| PsktError::InputSignatureFailed(index as _))?.bytes;
+    }
+    for (input, signature) in tx.inputs[..tx.num_inputs].iter_mut().zip(signatures) {
+        input.signature = signature;
+        input.sig_len = 64;
+        input.sighash_type = 1;
+        input.sigs[0].signature = signature;
+        input.sigs[0].sighash_type = 1;
+        input.sigs[0].pubkey_pos = 0;
+        input.sigs[0].present = true;
+        input.sig_count = 1;
     }
     Ok(tx.num_inputs)
 }

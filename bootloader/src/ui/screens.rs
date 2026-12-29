@@ -421,8 +421,13 @@ pub fn draw_tx_page(&mut self, tx: &crate::wallet::transaction::Transaction, pag
 
         if page == 0 {
             // Summary page
-            let tw = measure_header("TX REVIEW");
-            draw_oswald_header(&mut self.display, "TX REVIEW", (320 - tw) / 2, 30, COLOR_TEXT);
+            let title = match (tx.kip22, tx.funding_network) {
+                (true, 1) => "KIP-22 MAINNET",
+                (true, 2) => "KIP-22 TESTNET 10",
+                _ => "TX REVIEW",
+            };
+            let tw = measure_header(title);
+            draw_oswald_header(&mut self.display, title, (320 - tw) / 2, 30, COLOR_TEXT);
             Line::new(Point::new(20, 40), Point::new(300, 40))
                 .into_styled(PrimitiveStyle::with_stroke(KASPA_TEAL, 1))
                 .draw(&mut self.display).ok();
@@ -563,8 +568,14 @@ pub fn draw_tx_page(&mut self, tx: &crate::wallet::transaction::Transaction, pag
                 // out_idx stays 0-based for array indexing.
                 let display_idx = out_idx + 1;
                 let mut title = heapless::String::<32>::new();
+                if tx.kip22 {
+                    is_change = output.derivation_chain == 2;
+                    is_own = false;
+                }
                 if is_change {
                     write!(&mut title, "OUTPUT {display_idx} (CHANGE)").ok();
+                } else if tx.kip22 {
+                    write!(&mut title, "OUTPUT {display_idx} (PAYMENT)").ok();
                 } else if is_own {
                     write!(&mut title, "OUTPUT {display_idx} (OWN)").ok();
                 } else {
@@ -1768,10 +1779,18 @@ pub fn draw_home_grid(&mut self) {
 
     /// Draw confirm send screen with big touch-friendly buttons
     pub fn draw_confirm_send_screen(&mut self, amount_str: &str, fee_str: &str) {
+        self.draw_confirm_transaction("CONFIRM SEND?", amount_str, fee_str);
+    }
+
+    pub fn draw_confirm_kip22(&mut self, amount_str: &str, fee_str: &str) {
+        self.draw_confirm_transaction("CONFIRM TRANSACTION?", amount_str, fee_str);
+    }
+
+    fn draw_confirm_transaction(&mut self, title: &str, amount_str: &str, fee_str: &str) {
         self.clear_keep_nav();
 
-        let tw = measure_header("CONFIRM SEND?");
-        draw_oswald_header(&mut self.display, "CONFIRM SEND?", (320 - tw) / 2, 30, COLOR_TEXT);
+        let tw = measure_header(title);
+        draw_oswald_header(&mut self.display, title, (320 - tw) / 2, 30, COLOR_TEXT);
         Line::new(Point::new(20, 40), Point::new(300, 40))
             .into_styled(PrimitiveStyle::with_stroke(KASPA_TEAL, 1))
             .draw(&mut self.display).ok();

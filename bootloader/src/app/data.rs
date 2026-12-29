@@ -396,7 +396,7 @@ pub fn new() -> Self {
                 &["Show Seed Words", "QR Export", "Backup to SD"]
             ),
             watch_only_menu: crate::app::input::Menu::from_items(
-                &["kpub as QR", "kpub to SD"]
+                &["kpub as QR", "kpub to SD", "KIP-22 Testnet 10", "KIP-22 Mainnet"]
             ),
             signing_keys_menu: crate::app::input::Menu::from_items(
                 &["xprv Account", "Private Key"]
